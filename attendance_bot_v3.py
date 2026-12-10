@@ -17,7 +17,7 @@ Commands:
   /done                  -> student entries khatam kare
   /remove_student <roll> [class] -> student aur uski attendance remove kare
   /submit [class name]   -> selected class ke liye attendance submit guide
-  /backup [month]        -> monthly PDF; e.g. /backup April ya /backup last 3 months
+  /backup [month]        -> monthly PDF + Excel; e.g. /backup April ya /backup last 3 months
 
 Backup:   Private Telegram channel me bot ko admin banao aur uska ID BACKUP_CHANNEL_ID me set karo.
 """
@@ -31,6 +31,8 @@ import sqlite3
 import time
 import calendar
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone, time as dt_time
 from urllib.parse import parse_qsl
 
@@ -484,6 +486,145 @@ def build_monthly_pdf(class_name: str, year: int, month: int) -> bytes:
     return buf.getvalue()
 
 
+def build_xlsx(rows: list[list[str]], sheet_name: str = "Attendance") -> bytes:
+    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    document_rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    content_types_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+    def tag(namespace: str, name: str) -> str:
+        return f"{{{namespace}}}{name}"
+
+    def column_name(number: int) -> str:
+        name = ""
+        while number:
+            number, remainder = divmod(number - 1, 26)
+            name = chr(65 + remainder) + name
+        return name
+
+    worksheet = ET.Element(tag(main_ns, "worksheet"))
+    sheet_data = ET.SubElement(worksheet, tag(main_ns, "sheetData"))
+    for row_number, values in enumerate(rows, 1):
+        row = ET.SubElement(sheet_data, tag(main_ns, "row"), {"r": str(row_number)})
+        for column_number, value in enumerate(values, 1):
+            cell = ET.SubElement(
+                row,
+                tag(main_ns, "c"),
+                {"r": f"{column_name(column_number)}{row_number}", "t": "inlineStr"},
+            )
+            inline_string = ET.SubElement(cell, tag(main_ns, "is"))
+            ET.SubElement(inline_string, tag(main_ns, "t")).text = str(value)
+
+    workbook = ET.Element(tag(main_ns, "workbook"))
+    sheets = ET.SubElement(workbook, tag(main_ns, "sheets"))
+    ET.SubElement(
+        sheets,
+        tag(main_ns, "sheet"),
+        {"name": sheet_name, "sheetId": "1", tag(document_rel_ns, "id"): "rId1"},
+    )
+
+    package_relationships = ET.Element(tag(package_rel_ns, "Relationships"))
+    ET.SubElement(
+        package_relationships,
+        tag(package_rel_ns, "Relationship"),
+        {
+            "Id": "rId1",
+            "Type": f"{document_rel_ns}/officeDocument",
+            "Target": "xl/workbook.xml",
+        },
+    )
+    workbook_relationships = ET.Element(tag(package_rel_ns, "Relationships"))
+    ET.SubElement(
+        workbook_relationships,
+        tag(package_rel_ns, "Relationship"),
+        {
+            "Id": "rId1",
+            "Type": f"{document_rel_ns}/worksheet",
+            "Target": "worksheets/sheet1.xml",
+        },
+    )
+
+    content_types = ET.Element(tag(content_types_ns, "Types"))
+    ET.SubElement(
+        content_types,
+        tag(content_types_ns, "Default"),
+        {"Extension": "rels", "ContentType": "application/vnd.openxmlformats-package.relationships+xml"},
+    )
+    ET.SubElement(content_types, tag(content_types_ns, "Default"), {
+        "Extension": "xml",
+        "ContentType": "application/xml",
+    })
+    ET.SubElement(
+        content_types,
+        tag(content_types_ns, "Override"),
+        {
+            "PartName": "/xl/workbook.xml",
+            "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        },
+    )
+    ET.SubElement(
+        content_types,
+        tag(content_types_ns, "Override"),
+        {
+            "PartName": "/xl/worksheets/sheet1.xml",
+            "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+        },
+    )
+
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as xlsx:
+        xlsx.writestr("[Content_Types].xml", ET.tostring(content_types, encoding="utf-8", xml_declaration=True))
+        xlsx.writestr("_rels/.rels", ET.tostring(package_relationships, encoding="utf-8", xml_declaration=True))
+        xlsx.writestr("xl/workbook.xml", ET.tostring(workbook, encoding="utf-8", xml_declaration=True))
+        xlsx.writestr("xl/_rels/workbook.xml.rels", ET.tostring(workbook_relationships, encoding="utf-8", xml_declaration=True))
+        xlsx.writestr("xl/worksheets/sheet1.xml", ET.tostring(worksheet, encoding="utf-8", xml_declaration=True))
+    return output.getvalue()
+
+
+def build_daily_xlsx(class_id: int, present_rolls: list[str], attendance_date: str) -> bytes:
+    present = set(present_rolls)
+    rows = [[f"Attendance: {format_iso_date(attendance_date)}"], [], ["Roll", "Name", "Status"]]
+    rows.extend(
+        [roll, name, "Present" if roll in present else "Absent"]
+        for roll, name in get_class_students(class_id)
+    )
+    return build_xlsx(rows)
+
+
+def build_monthly_xlsx(class_id: int, class_name: str, year: int, month: int) -> bytes:
+    days_in_month = calendar.monthrange(year, month)[1]
+    prefix = f"{year}-{month:02d}-"
+    recorded_days = db.execute(
+        "SELECT COUNT(DISTINCT attendance_date) FROM attendance "
+        "WHERE class_id=? AND attendance_date LIKE ?",
+        (class_id, prefix + "%"),
+    ).fetchone()[0]
+    rows = [
+        [f"{COACHING_NAME} - {class_name} Attendance"],
+        [f"Month: {calendar.month_name[month]} {year}"],
+        [],
+        ["Roll", "Name"] + [str(day) for day in range(1, days_in_month + 1)] + ["Present", "Percent"],
+    ]
+    for roll, name in get_class_students(class_id):
+        present_days = {
+            int(date_text[-2:])
+            for date_text, in db.execute(
+                "SELECT DISTINCT attendance_date FROM attendance "
+                "WHERE class_id=? AND roll=? AND attendance_date LIKE ?",
+                (class_id, roll, prefix + "%"),
+            ).fetchall()
+        }
+        present_count = len(present_days)
+        percentage = present_count * 100.0 / recorded_days if recorded_days else 0.0
+        rows.append(
+            [roll, name]
+            + ["P" if day in present_days else "" for day in range(1, days_in_month + 1)]
+            + [str(present_count), f"{percentage:.1f}%"]
+        )
+    rows.extend([[], ["Recorded class days", str(recorded_days)]])
+    return build_xlsx(rows)
+
+
 # ------------------------------------------------------------------ MINI APP (web server)
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -509,6 +650,7 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
 .class-row{display:flex;gap:8px;align-items:center}
 .class-row .subject-select{flex:1}
 .date-input{width:145px;padding:9px 8px;border:1px solid var(--sec);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit}
+.month-input{width:145px;padding:9px 8px;border:1px solid var(--sec);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit}
 .search{margin-top:8px}
 .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px}
 .count{font-size:15px;font-weight:700}
@@ -516,6 +658,11 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
 .acts{display:flex;gap:6px}
 .act{padding:7px 11px;border-radius:8px;background:var(--sec);color:var(--fg);font-size:13px;font-weight:600;border:0}
 .hint{margin:10px 12px 0;padding:10px 12px;border-radius:10px;background:var(--sec);font-size:14px;color:var(--hint)}
+.class-list{display:grid;grid-template-columns:1fr;gap:22px;padding:24px 7%}
+.class-option{min-height:68px;border:0;border-radius:16px;background:#666;color:#fff;box-shadow:0 6px 12px #0004;font:inherit;font-size:18px;font-weight:700}
+.class-option:active{transform:scale(.98)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 12px}
+.view-title{padding:0 12px 4px;font-weight:700}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;padding:12px}
 .card{position:relative;border-radius:12px;overflow:hidden;background:var(--sec);border:3px solid transparent;transition:transform .08s;min-height:92px}
 .card:active{transform:scale(.97)}
@@ -537,20 +684,21 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
 .attendance-view th,.attendance-view td{border:1px solid var(--hint);padding:5px;text-align:center;white-space:nowrap}
 .attendance-view th:nth-child(2),.attendance-view td:nth-child(2){text-align:left;position:sticky;left:38px;background:var(--sec)}
 .attendance-view th:first-child,.attendance-view td:first-child{position:sticky;left:0;background:var(--sec)}
+.attendance-view th{position:sticky;top:0;background:var(--sec)}
 .present-mark{color:var(--ok);font-weight:800}
 @media (min-width:768px){.top{padding-top:48px}}
 </style>
 </head>
 <body>
-<div class="top">
+<div class="top" id="detailTop" style="display:none">
   <div class="class-row">
     <select class="subject-select" id="classSelect" aria-label="Select Class">
       <option value="">Select Class</option>
     </select>
     <input class="date-input" id="attendanceDate" type="date" aria-label="Attendance date">
+    <input class="month-input" id="monthSelect" type="month" aria-label="Select month and year">
   </div>
-  <input class="search" id="search" type="search" placeholder="Search by Name or Roll Number" aria-label="Students search karein">
-  <div class="bar">
+  <div class="bar" id="dailyBar" style="display:none">
     <div class="count" id="count">Present: 0 <small>/ 0</small></div>
     <div class="acts">
       <button class="act" id="btnAll">Select All</button>
@@ -558,9 +706,30 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
     </div>
   </div>
 </div>
-<div class="hint" id="hint">First select a class, then tap on the present students.</div>
+<div id="classScreen">
+  <div class="hint">Class select karein:</div>
+  <div class="class-list" id="classList"></div>
+  <div class="hint" id="noClasses" style="display:none">Koi class nahi mili.</div>
+</div>
+<div id="classView" style="display:none">
+  <div class="toolbar">
+    <button class="act" id="backClasses">Classes</button>
+    <button class="act" id="markAttendance">Mark Attendance</button>
+    <button class="act" id="exportPdf">PDF</button>
+    <button class="act" id="exportExcel">Excel</button>
+  </div>
+  <div class="view-title" id="monthLabel"></div>
+  <div class="attendance-view" id="attendanceView"></div>
+</div>
+<div id="dailyView" style="display:none">
+  <div class="toolbar">
+    <button class="act" id="backMonthly">Monthly Attendance</button>
+  </div>
+  <input class="search" id="search" type="search" placeholder="Search by Name or Roll Number" aria-label="Students search karein" style="margin:0 12px;width:calc(100% - 24px)">
+  <div class="hint" id="dailyHint">Present students select karein.</div>
 <div class="hint" id="empty" style="display:none">No students found.</div>
 <div class="grid" id="grid"></div>
+</div>
 <div class="err" id="err" style="display:none"></div>
 <div class="foot" id="foot"><button class="sub" id="submit">Submit</button></div>
 
@@ -573,11 +742,16 @@ let students = [], classes = [], selectedClass = null;
 const sel = new Set();
 
 const now = new Date();
+const monthDefault = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
 const dateDefault = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
 $("attendanceDate").value = dateDefault;
+$("monthSelect").value = monthDefault;
 
 function showError(msg) {
-  $("grid").style.display = "none"; $("hint").style.display = "none";
+  $("classScreen").style.display = "none";
+  $("detailTop").style.display = "none";
+  $("classView").style.display = "none";
+  $("dailyView").style.display = "none";
   $("err").style.display = "block"; $("err").textContent = msg;
 }
 function alertMsg(msg, cb) { if (tg && tg.showAlert) tg.showAlert(msg, cb); else { alert(msg); if (cb) cb(); } }
@@ -598,19 +772,87 @@ function updateCount() {
   $("count").innerHTML = "Present: " + sel.size + " <small>/ " + students.length + "</small>";
   document.querySelectorAll(".card").forEach((c) => c.classList.toggle("on", sel.has(c.dataset.roll)));
   const f = $("foot");
-  f.classList.toggle("show", !!selectedClass && sel.size > 0);
+  f.classList.toggle("show", !!selectedClass && $("dailyView").style.display !== "none");
   $("submit").textContent = "Submit (" + sel.size + ")";
   document.body.style.paddingBottom = f.classList.contains("show") ? "84px" : "12px";
 }
 
 function drawClasses() {
   const select = $("classSelect");
+  const list = $("classList");
   classes.forEach((c) => {
     const option = document.createElement("option");
     option.value = c.id;
     option.textContent = c.name;
     select.appendChild(option);
+
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "class-option";
+    card.textContent = c.name;
+    card.onclick = () => openClass(c.id);
+    list.appendChild(card);
   });
+  $("noClasses").style.display = classes.length ? "none" : "block";
+}
+
+async function loadAttendanceView() {
+  if (!selectedClass) return;
+  const month = $("monthSelect").value;
+  if (!month) return;
+  const view = $("attendanceView");
+  view.innerHTML = "";
+  try {
+    const d = await (await api(
+      "/api/classes/" + selectedClass.id + "/attendance?month=" + encodeURIComponent(month)
+    )).json();
+    $("monthLabel").textContent = selectedClass.name + " - " +
+      new Date(month + "-01T00:00:00").toLocaleDateString(undefined, { month: "long", year: "numeric" });
+
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const header = document.createElement("tr");
+    ["Roll", "Name", ...d.days.map(String), "Present", "Percent"].forEach((label) => {
+      const th = document.createElement("th");
+      th.textContent = label;
+      header.appendChild(th);
+    });
+    thead.appendChild(header);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    d.students.forEach((student) => {
+      const row = document.createElement("tr");
+      [student.roll, student.name].forEach((value) => {
+        const td = document.createElement("td");
+        td.textContent = value;
+        row.appendChild(td);
+      });
+      d.days.forEach((day) => {
+        const date = month + "-" + String(day).padStart(2, "0");
+        const td = document.createElement("td");
+        if (student.present_dates.includes(date)) {
+          td.textContent = "P";
+          td.className = "present-mark";
+        }
+        row.appendChild(td);
+      });
+      [String(student.present_count), student.percentage.toFixed(1) + "%"].forEach((value) => {
+        const td = document.createElement("td");
+        td.textContent = value;
+        row.appendChild(td);
+      });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    view.appendChild(table);
+
+    const summary = document.createElement("p");
+    summary.textContent = "Recorded class days: " + d.recorded_days;
+    view.appendChild(summary);
+  } catch (e) {
+    alertMsg("Attendance table load nahi hui: " + e.message);
+  }
 }
 
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
@@ -658,6 +900,31 @@ async function loadDailySelection() {
   updateCount();
 }
 
+async function openClass(classId) {
+  const found = classes.find((c) => c.id === Number(classId));
+  if (!found) return;
+  selectedClass = found;
+  $("classSelect").value = String(found.id);
+  $("classScreen").style.display = "none";
+  $("detailTop").style.display = "block";
+  $("classView").style.display = "block";
+  $("dailyView").style.display = "none";
+  $("dailyBar").style.display = "none";
+  $("foot").classList.remove("show");
+  document.body.style.paddingBottom = "12px";
+  $("search").value = "";
+  sel.clear();
+  try {
+    const d = await (await api("/api/classes/" + found.id + "/students")).json();
+    students = d.students;
+    drawGrid();
+    await loadAttendanceView();
+  } catch (e) {
+    alertMsg("Class load nahi hui: " + e.message);
+    backToClasses();
+  }
+}
+
 function filteredStudents() {
   const query = $("search").value.trim().toLocaleLowerCase();
   return students.filter((s) => (s.name + " " + s.roll).toLocaleLowerCase().includes(query));
@@ -674,37 +941,67 @@ function applySearch() {
   $("empty").style.display = visible === 0 ? "block" : "none";
 }
 
-$("classSelect").onchange = async () => {
-  const classId = $("classSelect").value || null;
-  if (!classId) {
-    selectedClass = null;
-    students = [];
-    sel.clear();
-    localStorage.removeItem("attendanceClassId");
-  } else {
-    selectedClass = classes.find((c) => c.id === Number(classId)) || null;
-    try {
-      const d = await (await api("/api/classes/" + classId + "/students")).json();
-      students = d.students;
-    } catch (e) {
-      alertMsg(e.message);
-      students = [];
-    }
-    localStorage.setItem("attendanceClassId", classId);
-  }
-  drawGrid();
+function backToClasses() {
+  selectedClass = null;
+  students = [];
+  sel.clear();
+  $("classSelect").value = "";
+  $("detailTop").style.display = "none";
+  $("classView").style.display = "none";
+  $("dailyView").style.display = "none";
+  $("classScreen").style.display = "block";
+  $("dailyBar").style.display = "none";
+  $("foot").classList.remove("show");
+  document.body.style.paddingBottom = "12px";
+}
+
+$("classSelect").onchange = () => {
+  const classId = $("classSelect").value;
+  if (classId) openClass(classId);
+  else backToClasses();
+};
+$("backClasses").onclick = backToClasses;
+$("markAttendance").onclick = async () => {
+  $("classView").style.display = "none";
+  $("dailyView").style.display = "block";
+  $("dailyBar").style.display = "flex";
+  $("search").value = "";
+  applySearch();
   await loadDailySelection();
-  $("hint").style.display = selectedClass ? "none" : "block";
-  updateCount();
+};
+$("backMonthly").onclick = () => {
+  $("dailyView").style.display = "none";
+  $("dailyBar").style.display = "none";
+  $("classView").style.display = "block";
+  $("foot").classList.remove("show");
+  document.body.style.paddingBottom = "12px";
 };
 $("search").oninput = applySearch;
 $("attendanceDate").onchange = async () => {
-  localStorage.setItem("attendanceDate", $("attendanceDate").value);
-  await loadDailySelection();
+  if ($("dailyView").style.display !== "none") await loadDailySelection();
 };
+$("monthSelect").onchange = loadAttendanceView;
 
-$("btnAll").onclick = () => { if (!selectedClass) { alertMsg("First select a class."); return; } filteredStudents().forEach((s) => sel.add(s.roll)); updateCount(); };
+$("btnAll").onclick = () => { filteredStudents().forEach((s) => sel.add(s.roll)); updateCount(); };
 $("btnClear").onclick = () => { sel.clear(); updateCount(); };
+
+async function exportMonthly(format) {
+  const button = format === "pdf" ? $("exportPdf") : $("exportExcel");
+  button.disabled = true;
+  try {
+    await api(
+      "/api/classes/" + selectedClass.id + "/export?month=" +
+      encodeURIComponent($("monthSelect").value) + "&format=" + format
+    );
+    alertMsg(format === "pdf" ? "Monthly PDF Telegram chat me bhej di." : "Excel file Telegram chat me bhej di.");
+  } catch (e) {
+    alertMsg("Export nahi hua: " + e.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+$("exportPdf").onclick = () => exportMonthly("pdf");
+$("exportExcel").onclick = () => exportMonthly("xlsx");
 
 async function doSubmit() {
   const btn = $("submit"); btn.disabled = true; btn.textContent = "Bhej raha hu...";
@@ -714,10 +1011,9 @@ async function doSubmit() {
       attendance_date: $("attendanceDate").value,
       present: Array.from(sel)
     }) });
-    localStorage.setItem("attendanceClassId", String(selectedClass.id));
-    localStorage.setItem("attendanceDate", $("attendanceDate").value);
     await loadDailySelection();
-    alertMsg("Attendance ki PDF chat mein bhej di gayi.");
+    await loadAttendanceView();
+    alertMsg("Attendance PDF aur Excel Telegram chat me bhej diye.", () => { if (tg) tg.close(); });
     btn.disabled = false;
     updateCount();
   } catch (e) {
@@ -737,17 +1033,6 @@ $("submit").onclick = () => {
     const d = await (await api("/api/init")).json();
     classes = d.classes;
     drawClasses();
-
-    const savedDate = localStorage.getItem("attendanceDate");
-    if (savedDate) $("attendanceDate").value = savedDate;
-    const savedClassId = localStorage.getItem("attendanceClassId");
-    if (savedClassId && classes.some((c) => c.id === Number(savedClassId))) {
-      $("classSelect").value = savedClassId;
-      $("classSelect").dispatchEvent(new Event("change"));
-    } else {
-      drawGrid();
-      updateCount();
-    }
   } catch (e) {
     showError("Access nahi mila: " + e.message);
   }
@@ -873,6 +1158,61 @@ async def web_class_attendance(request):
     })
 
 
+async def web_monthly_export(request):
+    user, err = auth_user(request)
+    if err:
+        return err
+    class_id = int(request.match_info["class_id"])
+    class_row = db.execute("SELECT name FROM classes WHERE id=?", (class_id,)).fetchone()
+    if not class_row:
+        return web.json_response({"error": "galat class"}, status=400)
+    class_name = class_row[0]
+
+    month = request.query.get("month", "")
+    if not re.fullmatch(r"\d{4}-\d{2}", month):
+        return web.json_response({"error": "galat month"}, status=400)
+    year, month_number = map(int, month.split("-"))
+    if month_number < 1 or month_number > 12:
+        return web.json_response({"error": "galat month"}, status=400)
+
+    report_format = request.query.get("format")
+    if report_format == "pdf":
+        data = build_monthly_pdf(class_name, year, month_number)
+        extension = "pdf"
+        caption = f"{COACHING_NAME} • {class_name} • {calendar.month_name[month_number]} {year} Attendance"
+    elif report_format == "xlsx":
+        data = build_monthly_xlsx(class_id, class_name, year, month_number)
+        extension = "xlsx"
+        caption = f"{COACHING_NAME} • {class_name} • {calendar.month_name[month_number]} {year} Attendance (Excel)"
+    else:
+        return web.json_response({"error": "format pdf ya xlsx hona chahiye"}, status=400)
+
+    filename = f"{class_name}_{calendar.month_name[month_number]}_{year}_Attendance.{extension}"
+    bot = request.app["bot"]
+    try:
+        await bot.send_document(
+            chat_id=BACKUP_CHANNEL_ID,
+            document=io.BytesIO(data),
+            filename=filename,
+            caption=caption,
+        )
+    except TelegramError as e:
+        return web.json_response({"error": f"Backup channel me report nahi bhej paya: {e}"}, status=502)
+    try:
+        await bot.send_document(
+            chat_id=user["id"],
+            document=io.BytesIO(data),
+            filename=filename,
+            caption=caption,
+        )
+    except TelegramError as e:
+        return web.json_response(
+            {"error": f"Report backup channel me save hui, lekin aapko DM nahi bhej paya: {e}"},
+            status=502,
+        )
+    return web.json_response({"ok": True, "format": report_format})
+
+
 async def web_class_attendance_date(request):
     user, err = auth_user(request)
     if err:
@@ -928,37 +1268,43 @@ async def web_submit(request):
     )
     db.commit()
     pdf = build_daily_pdf(class_name, present, attendance_date)
+    excel = build_daily_xlsx(class_id, present, attendance_date)
     tag = datetime.strptime(attendance_date, "%Y-%m-%d").strftime("%d_%B_%Y")
-    filename = f"{class_name}_Attendance_{tag}.pdf"
+    reports = [
+        (pdf, f"{class_name}_Attendance_{tag}.pdf"),
+        (excel, f"{class_name}_Attendance_{tag}.xlsx"),
+    ]
     caption = (
         f"{COACHING_NAME} • {class_name} • {format_iso_date(attendance_date)} • Total: {len(present)}\n"
         f"Created by Telegram user ID: {user['id']}"
     )
     bot = request.app["bot"]
-    try:
-        await bot.send_document(
-            chat_id=BACKUP_CHANNEL_ID,
-            document=io.BytesIO(pdf),
-            filename=filename,
-            caption=caption,
-        )
-    except TelegramError as e:
-        return web.json_response(
-            {"error": f"Backup channel me PDF nahi bhej paya: {e}"},
-            status=502,
-        )
-    try:
-        await bot.send_document(
-            chat_id=user["id"],
-            document=io.BytesIO(pdf),
-            filename=filename,
-            caption=caption,
-        )
-    except TelegramError as e:
-        return web.json_response(
-            {"error": f"PDF backup channel me save hui, lekin aapko DM nahi bhej paya: {e}"},
-            status=502,
-        )
+    for data, filename in reports:
+        try:
+            await bot.send_document(
+                chat_id=BACKUP_CHANNEL_ID,
+                document=io.BytesIO(data),
+                filename=filename,
+                caption=caption,
+            )
+        except TelegramError as e:
+            return web.json_response(
+                {"error": f"Backup channel me {filename} nahi bhej paya: {e}"},
+                status=502,
+            )
+    for data, filename in reports:
+        try:
+            await bot.send_document(
+                chat_id=user["id"],
+                document=io.BytesIO(data),
+                filename=filename,
+                caption=caption,
+            )
+        except TelegramError as e:
+            return web.json_response(
+                {"error": f"{filename} backup channel me save hui, lekin aapko DM nahi bhej paya: {e}"},
+                status=502,
+            )
     return web.json_response({"ok": True, "total": len(present)})
 
 
@@ -970,6 +1316,7 @@ def make_web_app(bot) -> web.Application:
     w.router.add_get("/api/classes/{class_id}/students", web_class_students)
     w.router.add_get("/api/classes/{class_id}/attendance-date", web_class_attendance_date)
     w.router.add_get("/api/classes/{class_id}/attendance", web_class_attendance)
+    w.router.add_get("/api/classes/{class_id}/export", web_monthly_export)
     w.router.add_post("/api/submit", web_submit)
     return w
 
@@ -1090,15 +1437,16 @@ async def send_monthly_backup(context, class_row, year, month):
     pdf = build_monthly_pdf(class_name, year, month)
     if not pdf:
         return
+    excel = build_monthly_xlsx(class_id, class_name, year, month)
     month_name = calendar.month_name[month]
-    filename = f"{class_name}_{month_name}_{year}_Attendance.pdf"
-    caption = f"{COACHING_NAME} • {class_name} • {month_name} {year} Attendance Sheet"
-    await context.bot.send_document(
-        chat_id=BACKUP_CHANNEL_ID,
-        document=io.BytesIO(pdf),
-        filename=filename,
-        caption=caption,
-    )
+    caption = f"{COACHING_NAME} • {class_name} • {month_name} {year} Attendance"
+    for data, extension in ((pdf, "pdf"), (excel, "xlsx")):
+        await context.bot.send_document(
+            chat_id=BACKUP_CHANNEL_ID,
+            document=io.BytesIO(data),
+            filename=f"{class_name}_{month_name}_{year}_Attendance.{extension}",
+            caption=caption,
+        )
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1122,7 +1470,7 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"Backup nahi bheja gaya: {exc}")
                 return
     await update.message.reply_text(
-        f"✅ {sent} monthly PDF{'' if sent == 1 else 's'} backup channel me bhej diye."
+        f"✅ {sent} monthly PDF + Excel report pair{'' if sent == 1 else 's'} backup channel me bhej diye."
     )
 
 
