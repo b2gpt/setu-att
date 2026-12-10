@@ -508,7 +508,6 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
 .subject-select,.search{width:100%;padding:11px 12px;border:1px solid var(--sec);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit;font-size:15px}
 .class-row{display:flex;gap:8px;align-items:center}
 .class-row .subject-select{flex:1}
-.month{width:145px;padding:9px 8px;border:1px solid var(--sec);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit}
 .date-input{width:145px;padding:9px 8px;border:1px solid var(--sec);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit}
 .search{margin-top:8px}
 .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px}
@@ -549,7 +548,6 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
       <option value="">Select Class</option>
     </select>
     <input class="date-input" id="attendanceDate" type="date" aria-label="Attendance date">
-    <input class="month" id="monthSelect" type="month" aria-label="Select month">
   </div>
   <input class="search" id="search" type="search" placeholder="Search by Name or Roll Number" aria-label="Students search karein">
   <div class="bar">
@@ -562,7 +560,6 @@ body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Bli
 </div>
 <div class="hint" id="hint">First select a class, then tap on the present students.</div>
 <div class="hint" id="empty" style="display:none">No students found.</div>
-<div class="attendance-view" id="attendanceView" style="display:none"></div>
 <div class="grid" id="grid"></div>
 <div class="err" id="err" style="display:none"></div>
 <div class="foot" id="foot"><button class="sub" id="submit">Submit</button></div>
@@ -576,9 +573,7 @@ let students = [], classes = [], selectedClass = null;
 const sel = new Set();
 
 const now = new Date();
-const monthDefault = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
 const dateDefault = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
-$("monthSelect").value = monthDefault;
 $("attendanceDate").value = dateDefault;
 
 function showError(msg) {
@@ -618,41 +613,6 @@ function drawClasses() {
   });
 }
 
-async function loadAttendanceView() {
-  if (!selectedClass) {
-    $("attendanceView").style.display = "none";
-    return;
-  }
-  const month = $("monthSelect").value;
-  if (!month) return;
-  try {
-    const d = await (await api("/api/classes/" + selectedClass.id + "/attendance?month=" + month)).json();
-    const days = d.days;
-    let html = '<table><thead><tr><th>Roll</th><th>Name</th>';
-    days.forEach((day) => { html += "<th>" + day + "</th>"; });
-    html += "<th>Present</th><th>Percent</th></tr></thead><tbody>";
-    d.students.forEach((student) => {
-      html += "<tr><td>" + student.roll + "</td><td>" + student.name + "</td>";
-      days.forEach((day) => {
-        const date = month + "-" + String(day).padStart(2, "0");
-        html += '<td class="' + (student.present_dates.includes(date) ? "present-mark" : "") + '">' +
-          (student.present_dates.includes(date) ? "P" : "") + "</td>";
-      });
-      html += "<td>" + student.present_count + "</td><td>" + student.percentage.toFixed(1) + "%</td></tr>";
-    });
-    html += "</tbody></table>";
-    const top = d.top_three.map((s) => s.name + " (" + s.roll + ") - " + s.percentage.toFixed(1) + "%").join(", ") || "No data";
-    const bottom = d.bottom_three.map((s) => s.name + " (" + s.roll + ") - " + s.percentage.toFixed(1) + "%").join(", ") || "No data";
-    html += "<p><b>Top 3:</b> " + top + "</p>";
-    html += "<p><b>Bottom 3:</b> " + bottom + "</p>";
-    html += "<p><b>Recorded class days:</b> " + d.recorded_days + "</p>";
-    $("attendanceView").innerHTML = html;
-    $("attendanceView").style.display = "block";
-  } catch (e) {
-    $("attendanceView").style.display = "none";
-  }
-}
-
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 function drawGrid() {
   const g = $("grid"); g.innerHTML = "";
@@ -672,6 +632,30 @@ function drawGrid() {
     g.appendChild(c);
   });
   applySearch();
+}
+
+async function loadDailySelection() {
+  if (!selectedClass) {
+    sel.clear();
+    updateCount();
+    return;
+  }
+  const attendanceDate = $("attendanceDate").value;
+  if (!attendanceDate) {
+    sel.clear();
+    updateCount();
+    return;
+  }
+  try {
+    const d = await (await api(
+      "/api/classes/" + selectedClass.id + "/attendance-date?date=" + encodeURIComponent(attendanceDate)
+    )).json();
+    sel.clear();
+    d.present.forEach((roll) => sel.add(String(roll)));
+  } catch (e) {
+    alertMsg(e.message);
+  }
+  updateCount();
 }
 
 function filteredStudents() {
@@ -696,6 +680,7 @@ $("classSelect").onchange = async () => {
     selectedClass = null;
     students = [];
     sel.clear();
+    localStorage.removeItem("attendanceClassId");
   } else {
     selectedClass = classes.find((c) => c.id === Number(classId)) || null;
     try {
@@ -705,15 +690,18 @@ $("classSelect").onchange = async () => {
       alertMsg(e.message);
       students = [];
     }
-    sel.clear();
+    localStorage.setItem("attendanceClassId", classId);
   }
   drawGrid();
-  await loadAttendanceView();
+  await loadDailySelection();
   $("hint").style.display = selectedClass ? "none" : "block";
   updateCount();
 };
 $("search").oninput = applySearch;
-$("monthSelect").onchange = loadAttendanceView;
+$("attendanceDate").onchange = async () => {
+  localStorage.setItem("attendanceDate", $("attendanceDate").value);
+  await loadDailySelection();
+};
 
 $("btnAll").onclick = () => { if (!selectedClass) { alertMsg("First select a class."); return; } filteredStudents().forEach((s) => sel.add(s.roll)); updateCount(); };
 $("btnClear").onclick = () => { sel.clear(); updateCount(); };
@@ -726,7 +714,12 @@ async function doSubmit() {
       attendance_date: $("attendanceDate").value,
       present: Array.from(sel)
     }) });
-    alertMsg("Attendance ki PDF chat mein bhej di gayi.", () => { if (tg) tg.close(); });
+    localStorage.setItem("attendanceClassId", String(selectedClass.id));
+    localStorage.setItem("attendanceDate", $("attendanceDate").value);
+    await loadDailySelection();
+    alertMsg("Attendance ki PDF chat mein bhej di gayi.");
+    btn.disabled = false;
+    updateCount();
   } catch (e) {
     alertMsg("Submit nahi hua: " + e.message);
     btn.disabled = false; updateCount();
@@ -743,7 +736,18 @@ $("submit").onclick = () => {
   try {
     const d = await (await api("/api/init")).json();
     classes = d.classes;
-    drawClasses(); drawGrid(); updateCount();
+    drawClasses();
+
+    const savedDate = localStorage.getItem("attendanceDate");
+    if (savedDate) $("attendanceDate").value = savedDate;
+    const savedClassId = localStorage.getItem("attendanceClassId");
+    if (savedClassId && classes.some((c) => c.id === Number(savedClassId))) {
+      $("classSelect").value = savedClassId;
+      $("classSelect").dispatchEvent(new Event("change"));
+    } else {
+      drawGrid();
+      updateCount();
+    }
   } catch (e) {
     showError("Access nahi mila: " + e.message);
   }
@@ -869,6 +873,28 @@ async def web_class_attendance(request):
     })
 
 
+async def web_class_attendance_date(request):
+    user, err = auth_user(request)
+    if err:
+        return err
+    class_id = int(request.match_info["class_id"])
+    attendance_date = request.query.get("date", "")
+    try:
+        attendance_date = datetime.strptime(attendance_date, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return web.json_response({"error": "galat attendance date"}, status=400)
+    present = [
+        roll
+        for roll, in db.execute(
+            "SELECT roll FROM attendance "
+            "WHERE class_id=? AND attendance_date=? "
+            "ORDER BY CAST(roll AS INTEGER), roll",
+            (class_id, attendance_date),
+        ).fetchall()
+    ]
+    return web.json_response({"present": present})
+
+
 async def web_submit(request):
     user, err = auth_user(request)
     if err:
@@ -885,8 +911,6 @@ async def web_submit(request):
         return web.json_response({"error": "galat class"}, status=400)
     class_name = class_row[0]
     present = [r for r, _ in get_class_students(class_id) if r in wanted]
-    if not present:
-        return web.json_response({"error": "koi present select nahi hai"}, status=400)
     if attendance_date:
         try:
             attendance_date = datetime.strptime(attendance_date, "%Y-%m-%d").strftime("%Y-%m-%d")
@@ -894,10 +918,6 @@ async def web_submit(request):
             return web.json_response({"error": "galat attendance date"}, status=400)
     else:
         attendance_date = datetime.now(IST).strftime("%Y-%m-%d")
-    db.executemany(
-        "INSERT OR IGNORE INTO attendance(class_id, attendance_date, roll) VALUES(?,?,?)",
-        [(class_id, attendance_date, roll) for roll in present],
-    )
     db.execute(
         "DELETE FROM attendance WHERE class_id=? AND attendance_date=?",
         (class_id, attendance_date),
@@ -908,10 +928,10 @@ async def web_submit(request):
     )
     db.commit()
     pdf = build_daily_pdf(class_name, present, attendance_date)
-    tag = datetime.now(IST).strftime("%d_%B_%Y_%I-%M%p")
+    tag = datetime.strptime(attendance_date, "%Y-%m-%d").strftime("%d_%B_%Y")
     filename = f"{class_name}_Attendance_{tag}.pdf"
     caption = (
-        f"{COACHING_NAME} • {class_name} • {today_str()} • {time_str()} IST • Total: {len(present)}\n"
+        f"{COACHING_NAME} • {class_name} • {format_iso_date(attendance_date)} • Total: {len(present)}\n"
         f"Created by Telegram user ID: {user['id']}"
     )
     bot = request.app["bot"]
@@ -948,6 +968,7 @@ def make_web_app(bot) -> web.Application:
     w.router.add_get("/", web_index)
     w.router.add_get("/api/init", web_init)
     w.router.add_get("/api/classes/{class_id}/students", web_class_students)
+    w.router.add_get("/api/classes/{class_id}/attendance-date", web_class_attendance_date)
     w.router.add_get("/api/classes/{class_id}/attendance", web_class_attendance)
     w.router.add_post("/api/submit", web_submit)
     return w
